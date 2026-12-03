@@ -72,6 +72,18 @@ export function createProfileSlot({game,slot,storage,load,normalize,defaults,leg
  return {bind,get,set,sync,isDirty:owner=>{try{return !!read(owner)?.dirty}catch{return false}},get uid(){return uid}};
 }
 
+// Local export only. Never upload backup contents or scan unrelated browser storage.
+export function buildMigrationBackup({game,uid,storage,legacyKeys,scopedKeys,now=()=>new Date().toISOString()}){
+ if(!uid||!['jara','pazu','cross','hunt','cube','dungeon'].includes(game))throw Error('BACKUP_OWNER_REQUIRED');
+ const collect=keys=>Object.fromEntries([...new Set(keys)].map(k=>{if(typeof k!=='string'||!k)throw Error('INVALID_BACKUP_KEY');return [k,storage.getItem(k)]}).filter(([,v])=>v!==null));
+ return {format:'nyan-cloud-migration-backup',version:1,game,uid,createdAt:now(),legacy:collect(legacyKeys),scoped:collect(scopedKeys)};
+}
+export function downloadMigrationBackup(input){
+ const backup=buildMigrationBackup(input),blob=new Blob([JSON.stringify(backup,null,2)],{type:'application/json'}),url=URL.createObjectURL(blob),a=document.createElement('a');
+ a.href=url;a.download=input.game+'-migration-backup.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
+
+function backupLegacyKeys(uid){return ['nyan-hunt-v02:'+uid,...['cave','forest','town','demon'].map(k=>'nyan-hunt-v02:'+uid+':'+k)]}
 export function makePuzzleSync({game,anchor,slots,onChange=()=>{},canApply=()=>true,storage=localStorage,load=()=>import('https://anmilited.github.io/nyan-portal/cloud-save-sdk.js')}){
  if(new URLSearchParams(location.search).get('cloud-sync-preview')!=='1')return null;
  let uid=null;const profiles={},states={};const root=document.createElement('div');root.style.cssText='display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:12px;padding:8px 0';
@@ -81,8 +93,8 @@ export function makePuzzleSync({game,anchor,slots,onChange=()=>{},canApply=()=>t
  const migrate=btn('旧データを引き継ぐ',()=>{if(canApply()&&uid&&confirm('この端末の旧データが現在のID本人のものだと確認しましたか？ 空のクラウド枠だけに取り込みます。旧データは残します。'))for(const p of Object.values(profiles))void p.sync({force:true,importLegacy:true})});
  const remote=btn('競合：クラウドを採用',()=>{if(canApply()&&confirm('競合した端末データをこの端末に退避し、クラウド側を採用しますか？'))for(const [slot,p] of Object.entries(profiles))if(states[slot]==='conflict')void p.sync({force:true,acceptRemote:true})});
  const exportLocal=btn('端末データを書き出す',()=>{if(!uid)return;const data=Object.fromEntries(Object.entries(profiles).map(([k,p])=>[k,p.get(uid)]));const blob=new Blob([JSON.stringify({version:1,game,slots:data},null,2)],{type:'application/json'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=game+'-cloud-backup.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)});
- root.append(status,refresh,migrate,remote,exportLocal);anchor.after(root);
- function label(){const v=Object.values(states);status.textContent=!uid?'クラウド同期：ゲスト':v.includes('conflict')?'クラウド同期：競合あり・端末データ保持中':v.some(x=>['offline','unavailable','local_error','auth_changed'].includes(x))?'クラウド同期：未接続・端末保存':v.some(x=>['pending','deferred','changed_retry','local'].includes(x))?'クラウド同期：確認・送信待ち':'クラウド同期：確認済み';refresh.hidden=migrate.hidden=exportLocal.hidden=!uid;remote.hidden=!uid||!v.includes('conflict')}
+ const backup=btn('移行前バックアップ',()=>{if(uid)downloadMigrationBackup({game,uid,storage,legacyKeys:backupLegacyKeys(uid),scopedKeys:Object.keys(profiles).map(slot=>'nyan-cloud-profile-v1:'+game+':'+slot+':'+uid)})});root.append(status,refresh,migrate,remote,exportLocal,backup);anchor.after(root);
+ function label(){const v=Object.values(states);status.textContent=!uid?'クラウド同期：ゲスト':v.includes('conflict')?'クラウド同期：競合あり・端末データ保持中':v.some(x=>['offline','unavailable','local_error','auth_changed'].includes(x))?'クラウド同期：未接続・端末保存':v.some(x=>['pending','deferred','changed_retry','local'].includes(x))?'クラウド同期：確認・送信待ち':'クラウド同期：確認済み';refresh.hidden=migrate.hidden=exportLocal.hidden=backup.hidden=!uid;remote.hidden=!uid||!v.includes('conflict')}
  for(const [slot,opt] of Object.entries(slots))profiles[slot]=createProfileSlot({game,slot,storage,load,...opt,onState:s=>{if(s.uid!==uid)return;states[slot]=s.status;label();if(canApply())onChange(slot,s.value,s.status)}});
  function bind(next){next=next||null;if(next===uid)return;uid=next;for(const p of Object.values(profiles))p.bind(uid);label();if(uid)sync()}
  function sync(force=false){if(!uid)return;for(const p of Object.values(profiles))void p.sync({force})}
