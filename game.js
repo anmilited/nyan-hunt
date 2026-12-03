@@ -75,13 +75,44 @@ let player=null,sdk=null,profile=blankData(),sessionUid=null,profileUid=null,res
 let cloud=null;
 const stageList=[...stages,demonStage];
 const uint=(n,max=1000000000)=>Number.isSafeInteger(n)&&n>=0&&n<=max;
-function huntRecordsNorm(v){
+function huntBase(v){
  const out={};
  for(const st of stageList){
   const x=v?.[st.id]??blankData(),ids=stageDefs(st).map(m=>m.id),medals=ids.filter(id=>Array.isArray(x.medals)&&x.medals.includes(id));
   out[st.id]={medals,clears:uint(x.clears)?x.clears:0,best:uint(x.best,6400)?x.best:0,minMoves:uint(x.minMoves,st.n*st.n)&&x.minMoves>0?x.minMoves:null,minTime:uint(x.minTime)&&x.minTime>0?x.minTime:null,perfect:uint(x.perfect)?x.perfect:0,failures:uint(x.failures)?x.failures:0,title:medals.includes(x.title)?x.title:''};
  }
  return out;
+}
+function huntRecordsNorm(v){
+ const base=huntBase(v?.ledger?.base??v),events={};
+ for(const [id,e] of Object.entries(v?.ledger?.events??{}).sort(([a],[b])=>a.localeCompare(b))){
+  const st=stageList.find(x=>x.id===e?.stage);
+  if(!/^[A-Za-z0-9_-]{8,100}$/.test(id)||!st||typeof e.win!=='boolean'||!uint(e.score,6400)||!uint(e.steps,st.n*st.n)||!uint(e.seconds)||!uint(e.misses))throw Error('INVALID_HUNT_EVENT');
+  events[id]={stage:st.id,win:e.win,score:e.score,steps:e.steps,seconds:e.seconds,misses:e.misses};
+ }
+ const out=huntBase(base);
+ for(const e of Object.values(events)){
+  const st=stageList.find(x=>x.id===e.stage),d=out[e.stage];
+  if(e.win){d.clears++;d.best=Math.max(d.best,e.score);d.minMoves=Math.min(d.minMoves??Infinity,e.steps);d.minTime=Math.min(d.minTime??Infinity,e.seconds);if(!e.misses)d.perfect++}else d.failures++;
+  for(const m of stageDefs(st))if(!d.medals.includes(m.id)&&m.test(d,e))d.medals.push(m.id);
+ }
+ for(const st of stageList){const d=out[st.id];d.medals=stageDefs(st).map(m=>m.id).filter(id=>d.medals.includes(id));const title=v?.[st.id]?.title??base[st.id].title;d.title=d.medals.includes(title)?title:''}
+ return {...out,ledger:{base,events}};
+}
+function mergeHuntRecords(a,b){
+ a=huntRecordsNorm(a);b=huntRecordsNorm(b);
+ const strip=x=>Object.fromEntries(stageList.map(st=>[st.id,{...x[st.id],title:''}]));
+ if(JSON.stringify(strip(a.ledger.base))!==JSON.stringify(strip(b.ledger.base)))throw Error('LEGACY_BASE_CONFLICT');
+ const events={...b.ledger.events};for(const [id,e] of Object.entries(a.ledger.events)){if(events[id]&&JSON.stringify(events[id])!==JSON.stringify(e))throw Error('RESULT_CONFLICT');events[id]=e}
+ return huntRecordsNorm({...a,ledger:{base:a.ledger.base,events}});
+}
+function commitHuntEvent(uid,r){
+ const records=cloud.get('records',uid),id=resultId;if(!id)return false;
+ const e={stage:stage.id,win:r.win,score:r.score,steps:r.steps,seconds:r.seconds,misses:r.misses};
+ const old=records.ledger.events[id];if(old&&JSON.stringify(old)!==JSON.stringify(e))return false;
+ const next=huntRecordsNorm({...records,ledger:{base:records.ledger.base,events:{...records.ledger.events,[id]:e}}});
+ if(!cloud.set('records',uid,next))return false;
+ profile=next[stage.id];return true;
 }
 function huntRunNorm(v){
  if(v===null)return null;
@@ -94,14 +125,14 @@ function huntRunNorm(v){
  return {stage:st.id,board:{b:b.b,m:b.m,cat:b.cat,steps:b.steps,misses:b.misses,escapes:b.escapes,passes:b.passes,done:false,...(st.bombCount?{bombs:b.bombs}:{})},elapsed:v.elapsed,decor:v.decor,resultId:v.resultId};
 }
 function readProfileFor(uid,st=stage){return cloud&&uid?cloud.get('records',uid)[st.id]:read(key(uid,st),{})}
-function writeProfileFor(uid,v,st=stage){if(cloud&&uid){const records=cloud.get('records',uid);return cloud.set('records',uid,{...records,[st.id]:v})}return write(key(uid,st),v)}
+function writeProfileFor(uid,v,st=stage){if(cloud&&uid){const records=cloud.get('records',uid);return cloud.set('records',uid,{...records,[st.id]:{...records[st.id],title:v.title}})}return write(key(uid,st),v)}
 function persistHuntRun(){if(!cloud||!sessionUid||!begun||!s||s.done)return;cloud.set('run',sessionUid,{stage:stage.id,board:s,elapsed:Math.max(0,Date.now()-started),decor,resultId})}
 function closeHuntRun(){if(cloud&&sessionUid)cloud.set('run',sessionUid,null)}
 let resumeButton=null;
-function refreshResume(){if(resumeButton)resumeButton.hidden=!cloud?.uid||begun&&!s?.done||!cloud.get('run')}
+function refreshResume(){if(resumeButton){const v=cloud?.uid?cloud.get('run'):null;resumeButton.hidden=!v||begun&&!s?.done||!!cloud.get('records').ledger.events[v.resultId]}}
 function resumeHunt(){
  if(!cloud?.uid||begun&&!s.done)return;
- const v=cloud.get('run');if(!v)return;
+ const v=cloud.get('run');if(!v||cloud.get('records').ledger.events[v.resultId])return;
  const st=stageList.find(x=>x.id===v.stage);if(!st)return;
  setStage(st);gameSerial++;s=JSON.parse(JSON.stringify(v.board));decor=v.decor.slice();previous=[];sessionUid=cloud.uid;resultId=v.resultId;begun=true;finishedSeconds=0;
  profile=loadProfile(sessionUid);renderCollection();$('overlay').hidden=true;$('pass').checked=false;setMode(1);$('start').disabled=true;$('startCover').hidden=true;buildBoard();started=Date.now()-v.elapsed;$('board').hidden=false;$('boardViewport').hidden=false;$('playZoom').hidden=false;boardZoom.setBase(E.N);$('fill').disabled=false;$('blank').disabled=false;renderBoard();$('message').textContent='保存された探索を再開しました。';refreshResume();
@@ -172,14 +203,14 @@ const boardZoom=createHuntZoom($('board'),$('boardViewport'),$('playZoom'));
 window.addEventListener('resize',()=>{if(!$('boardViewport').hidden)boardZoom.resize()});
 
 function newGame(){if(cloud&&begun&&s&&!s.done)closeHuntRun();gameSerial++;s=E.start();started=0;begun=false;finishedSeconds=0;sessionUid=null;resultId=null;decor=Array.from({length:E.S},()=>Math.floor(Math.random()*stage.art.length));previous=[];profile=loadProfile(player?.uid);$('overlay').hidden=true;$('pass').checked=false;setMode(1);$('board').hidden=true;$('boardViewport').hidden=true;$('playZoom').hidden=true;boardZoom.reset();$('board').replaceChildren();$('startCover').hidden=false;$('startCat').innerHTML=isDemon()?demonCat:cat;$('resultTitle').textContent='つかまえた！';$('again').textContent='もう一度！';$('start').disabled=false;$('fill').disabled=true;$('blank').disabled=true;renderStats();renderCollection();$('message').textContent='🐾 準備ができたらスタート！';refreshResume()}
-function startGame(){if(begun||s.done)return;if(cloud?.uid&&cloud.get('run')&&!confirm('保存中の探索を終了して、新しい問題を始めますか？'))return;begun=true;sessionUid=player?.uid??null;try{resultId=sdk&&sessionUid?sdk.newResultId():null}catch{resultId=null}profile=loadProfile(sessionUid);renderCollection();$('start').disabled=true;$('startCover').hidden=true;buildBoard();started=Date.now();$('board').hidden=false;$('boardViewport').hidden=false;$('playZoom').hidden=false;boardZoom.setBase(E.N);$('fill').disabled=false;$('blank').disabled=false;renderBoard();$('message').textContent='🐾 どこに隠れているかな？ 数字から探してみよう。';$('cell0').focus();persistHuntRun();refreshResume()}
+function startGame(){if(begun||s.done)return;if(cloud?.uid&&cloud.get('run')&&!confirm('保存中の探索を終了して、新しい問題を始めますか？'))return;begun=true;sessionUid=player?.uid??null;try{resultId=sessionUid?(sdk?.newResultId?.()??crypto.randomUUID()):null}catch{resultId=null}profile=loadProfile(sessionUid);renderCollection();$('start').disabled=true;$('startCover').hidden=true;buildBoard();started=Date.now();$('board').hidden=false;$('boardViewport').hidden=false;$('playZoom').hidden=false;boardZoom.setBase(E.N);$('fill').disabled=false;$('blank').disabled=false;renderBoard();$('message').textContent='🐾 どこに隠れているかな？ 数字から探してみよう。';$('cell0').focus();persistHuntRun();refreshResume()}
 function turn(i,v){if(!begun||s.done||s.m[i]!==-1)return;const pass=$('pass').checked,r=E.play(s,i,v,pass);if(r.kind==='ignored')return;if(r.kind==='bomb'){finishedSeconds=Math.max(1,Math.floor((Date.now()-started)/1000));renderBoard();finishFailure();return}if(r.kind==='miss'){const el=$('cell'+i);el.classList.remove('wrong');void el.offsetWidth;el.classList.add('wrong');$('message').textContent='ちがうみたい！ 今の数字をもう一度見てね。';renderStats();persistHuntRun();return} $('pass').checked=false;if(r.kind==='caught')finishedSeconds=Math.max(1,Math.floor((Date.now()-started)/1000));renderBoard();if(r.kind==='caught'){finish();return}persistHuntRun();if(r.kind==='moved')$('message').textContent=r.hit?'🐾 にゃにゃっ！ 逃げられた！': '🐾 にゃんこが移動！ 数字を確認してね。';else $('message').textContent='探索成功！ にゃんこは静かに隠れている…';if(s.steps===E.MIN-1)$('message').textContent+=' 次の手から捕獲できるよ！'}
 function renderUnlocks(unlock){const el=$('unlocks');el.replaceChildren();if(!unlock.length){el.textContent='次の記録に挑戦しよう！';return}const heading=document.createElement('strong');heading.textContent='🐾 新しい肉球・称号を獲得！';el.append(heading);for(const m of unlock){const item=document.createElement('div');item.className='unlock-item';const title=document.createElement('b');title.textContent=m.name;const reason=document.createElement('span');reason.textContent='獲得条件：'+m.condition;item.append(title,reason);el.append(item)}}
-function finish(){const r={win:true,score:E.score(s,finishedSeconds),steps:s.steps,seconds:finishedSeconds,misses:s.misses};const d=loadProfile(sessionUid);d.clears++;d.best=Math.max(d.best,r.score);d.minMoves=Math.min(d.minMoves??Infinity,r.steps);d.minTime=Math.min(d.minTime??Infinity,r.seconds);if(!r.misses)d.perfect++;const unlock=[];for(const m of defs)if(!d.medals.includes(m.id)&&m.test(d,r)){d.medals.push(m.id);unlock.push(m)}profile=d;const saved=writeProfileFor(sessionUid,d);closeHuntRun();refreshResume();renderCollection();$('message').textContent='🐾 にゃんこ捕獲成功！';$('resultCat').innerHTML=isDemon()?demonCat:cat;$('resultTitle').textContent=isDemon()?'魔王討伐成功！':'つかまえた！';$('overlay').children[0].classList.toggle('demon-result',isDemon());$('again').textContent='もう一度！';$('resultRank').textContent=(r.score>=5000?'金':r.score>=3000?'銀':'銅')+'の肉球';$('resultScore').textContent=r.score.toLocaleString()+' 点';$('resultStats').textContent=r.steps+'手 / '+r.seconds+'秒 / ミス '+r.misses+'回';renderUnlocks(unlock);$('overlay').hidden=false;$('close').focus();if(!saved)$('sync').textContent='端末保存に失敗しました。';if(sessionUid&&resultId&&player?.uid===sessionUid){const metrics=isDemon()?{demon_clears:1}:{clears:1};if(stage.id==='park')metrics.high_score=r.score;else metrics[stage.id+'_score']=r.score;metrics[stage.id+'_moves']=r.steps;if(r.seconds<=86400)metrics[stage.id+'_time']=r.seconds;queue.push({uid:sessionUid,id:resultId,metrics,sent:[]});write(qKey,queue);void flush()}else if(sessionUid&&player?.uid!==sessionUid)$('sync').textContent='アカウントが変わったためランキング送信なし。'}
+function finish(){const r={win:true,score:E.score(s,finishedSeconds),steps:s.steps,seconds:finishedSeconds,misses:s.misses};const d=loadProfile(sessionUid);d.clears++;d.best=Math.max(d.best,r.score);d.minMoves=Math.min(d.minMoves??Infinity,r.steps);d.minTime=Math.min(d.minTime??Infinity,r.seconds);if(!r.misses)d.perfect++;const unlock=[];for(const m of defs)if(!d.medals.includes(m.id)&&m.test(d,r)){d.medals.push(m.id);unlock.push(m)}profile=d;const saved=cloud&&sessionUid?commitHuntEvent(sessionUid,r):writeProfileFor(sessionUid,d);if(saved)closeHuntRun();refreshResume();renderCollection();$('message').textContent='🐾 にゃんこ捕獲成功！';$('resultCat').innerHTML=isDemon()?demonCat:cat;$('resultTitle').textContent=isDemon()?'魔王討伐成功！':'つかまえた！';$('overlay').children[0].classList.toggle('demon-result',isDemon());$('again').textContent='もう一度！';$('resultRank').textContent=(r.score>=5000?'金':r.score>=3000?'銀':'銅')+'の肉球';$('resultScore').textContent=r.score.toLocaleString()+' 点';$('resultStats').textContent=r.steps+'手 / '+r.seconds+'秒 / ミス '+r.misses+'回';renderUnlocks(unlock);$('overlay').hidden=false;$('close').focus();if(!saved)$('sync').textContent='端末保存に失敗しました。';if(sessionUid&&resultId&&player?.uid===sessionUid){const metrics=isDemon()?{demon_clears:1}:{clears:1};if(stage.id==='park')metrics.high_score=r.score;else metrics[stage.id+'_score']=r.score;metrics[stage.id+'_moves']=r.steps;if(r.seconds<=86400)metrics[stage.id+'_time']=r.seconds;queue.push({uid:sessionUid,id:resultId,metrics,sent:[]});write(qKey,queue);void flush()}else if(sessionUid&&player?.uid!==sessionUid)$('sync').textContent='アカウントが変わったためランキング送信なし。'}
 
-function finishFailure(){const r={win:false,score:0,steps:s.steps,seconds:finishedSeconds,misses:s.misses},d=loadProfile(sessionUid);d.failures++;const unlock=[];for(const m of defs)if(!d.medals.includes(m.id)&&m.test(d,r)){d.medals.push(m.id);unlock.push(m)}profile=d;const saved=writeProfileFor(sessionUid,d);closeHuntRun();refreshResume();renderCollection();$('message').textContent='💥 爆弾発動！ 魔王に逃げられた…';$('resultCat').innerHTML=demonCat;$('resultTitle').textContent='GAME OVER';$('resultRank').textContent='爆弾にやられた！';$('resultScore').textContent='討伐失敗';$('resultStats').textContent=r.steps+'手 / '+r.seconds+'秒 / 次は新しい盤面で挑戦';$('overlay').children[0].classList.add('demon-result');$('again').textContent='新しい盤面で再挑戦';renderUnlocks(unlock);$('overlay').hidden=false;$('again').focus();if(!saved)$('sync').textContent='端末保存に失敗しました。'}
+function finishFailure(){const r={win:false,score:0,steps:s.steps,seconds:finishedSeconds,misses:s.misses},d=loadProfile(sessionUid);d.failures++;const unlock=[];for(const m of defs)if(!d.medals.includes(m.id)&&m.test(d,r)){d.medals.push(m.id);unlock.push(m)}profile=d;const saved=cloud&&sessionUid?commitHuntEvent(sessionUid,r):writeProfileFor(sessionUid,d);if(saved)closeHuntRun();refreshResume();renderCollection();$('message').textContent='💥 爆弾発動！ 魔王に逃げられた…';$('resultCat').innerHTML=demonCat;$('resultTitle').textContent='GAME OVER';$('resultRank').textContent='爆弾にやられた！';$('resultScore').textContent='討伐失敗';$('resultStats').textContent=r.steps+'手 / '+r.seconds+'秒 / 次は新しい盤面で挑戦';$('overlay').children[0].classList.add('demon-result');$('again').textContent='新しい盤面で再挑戦';renderUnlocks(unlock);$('overlay').hidden=false;$('again').focus();if(!saved)$('sync').textContent='端末保存に失敗しました。'}
 
 $('start').onclick=startGame;$('fill').onclick=()=>setMode(1);$('blank').onclick=()=>setMode(0);$('restart').onclick=()=>{if(!begun||s.done||confirm('今の探索を終了して、新しい問題にしますか？'))newGame()};$('again').onclick=newGame;$('close').onclick=()=>{$('overlay').hidden=true;$('restart').focus()};$('help').onclick=()=>{$('rules').open=!$('rules').open;if($('rules').open)$('rules').scrollIntoView({behavior:'smooth',block:'nearest'})};$('title').onchange=()=>{profile.title=$('title').value;writeProfileFor(profileUid,profile)};document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!$('overlay').hidden)$('close').click()});document.addEventListener('visibilitychange',()=>{if(!document.hidden)void refreshPlayer()});window.addEventListener('pageshow',e=>{if(e.persisted)void refreshPlayer()});window.addEventListener('online',()=>void refreshPlayer());setInterval(()=>{if(!s.done)renderStats()},250);cloud=makePuzzleSync({game:'hunt',anchor:$('account'),canApply:()=>!begun||s?.done===true,onChange:()=>{if(!begun||s?.done){profile=loadProfile(player?.uid);renderCollection();refreshResume()}},slots:{
- records:{defaults:()=>huntRecordsNorm(null),normalize:huntRecordsNorm,legacy:()=>{const uid=cloud?.uid;if(!uid)return null;const values=stageList.map(st=>[st.id,read(key(uid,st),null)]);return values.every(([,v])=>v===null)?null:Object.fromEntries(values)}},
+ records:{defaults:()=>huntRecordsNorm(null),normalize:huntRecordsNorm,merge:mergeHuntRecords,legacy:()=>{const uid=cloud?.uid;if(!uid)return null;const values=stageList.map(st=>[st.id,read(key(uid,st),null)]);return values.every(([,v])=>v===null)?null:Object.fromEntries(values)}},
  run:{defaults:()=>null,normalize:huntRunNorm,legacy:()=>null}
  }});if(cloud){resumeButton=document.createElement('button');resumeButton.type='button';resumeButton.textContent='前の探索をつづける';resumeButton.hidden=true;resumeButton.onclick=resumeHunt;$('start').after(resumeButton);window.addEventListener('pagehide',persistHuntRun);window.addEventListener('online',()=>{if(!begun||s?.done)cloud.sync(true)})}setStage(stage);newGame();void refreshPlayer();
